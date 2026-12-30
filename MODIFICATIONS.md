@@ -23,7 +23,7 @@
   - 原来只订阅 MediaRemote 选中的那一个客户端。新增每 2 秒轮询：对正在运行
     的常见播放器（Music、Spotify、Chrome、Safari、Edge、Brave、Arc、
     Firefox、IINA、VLC、网易云）逐个跑 `adapter get --bundle-id=<ID>`
-    （新版 mediaremote-adapter，PR #42），正在放的优先、最近活跃的其次。
+    （新版 mediaremote-adapter，PR #42）。优先级：流在放 > 轮询在放（最新）> 流暂停有内容 > 轮询暂停（最新），故意让流优先，避免两个 App 同时放时岛上来回横跳。
   - 流断了 1 秒后自动重连；换播放器时第一帧按全量处理，不继承上一个播放器
     的歌名（借 power.notch 的修法）。
   - 胜出者换歌且没封面时，单独跑一次带封面的 `get` 补抓。
