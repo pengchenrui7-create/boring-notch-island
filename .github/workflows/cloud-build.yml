@@ -1,5 +1,7 @@
 # Cloud Build — 灵动岛 2.1（个人自用版）
 #
+#
+# 注：曾因 GitHub 未识别该文件，改动注释行后重新推送以强制重新解析。
 # 用途：在 GitHub Actions 的 macOS runner 上编出成品 .app，不需要本机装
 # Xcode、不需要付费开发者账号、不需要任何 secrets。
 #
