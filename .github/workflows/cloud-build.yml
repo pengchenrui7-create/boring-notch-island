@@ -40,7 +40,7 @@ jobs:
       VERSION_INPUT: ${{ inputs.version }}
       ADAPTER_PIN: 9e9dcbe4f05e322a35e818c256b3e960c3a74f28
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
