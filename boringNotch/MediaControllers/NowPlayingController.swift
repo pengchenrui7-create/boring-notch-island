@@ -555,27 +555,32 @@ final class NowPlayingController: ObservableObject, MediaControllerProtocol {
 
     // MARK: - 胜出者选择
 
-    /// 从流、轮询、兜底里挑一个显示。优先级：
-    /// 正在放的（流 > 轮询，按最近活跃排序）> 暂停但有内容的 > 兜底 > 保持现状。
+    /// 从流、轮询、兜底里挑一个显示。优先级（故意让流优先，避免两个 App
+    /// 同时放时岛上来回横跳）：
+    /// 流在放 > 轮询在放（最新）> 流暂停但有内容 > 轮询暂停（最新）>
+    /// CoreAudio 兜底 > 保持现状。
     private func recomputeActiveState() async {
-        var candidates: [(state: PlaybackState, lastSeen: Date)] = []
-        if let stream = streamPlaybackState, !stream.title.isEmpty || stream.isPlaying {
-            candidates.append((stream, stream.lastUpdated))
-        }
+        var polledCandidates: [(state: PlaybackState, lastSeen: Date)] = []
         for (_, entry) in polledStates {
             if !entry.state.title.isEmpty || entry.state.isPlaying {
-                candidates.append((entry.state, entry.lastSeen))
+                polledCandidates.append((entry.state, entry.lastSeen))
             }
         }
         // 剪掉 10 秒没再见过的轮询记录，避免死掉的 App 一直占着。
         let now = Date()
         polledStates = polledStates.filter { now.timeIntervalSince($0.value.lastSeen) < 10 }
 
-        let playing = candidates.filter { $0.state.isPlaying }
+        let stream = streamPlaybackState
+        let streamUsable = stream != nil && (!stream!.title.isEmpty || stream!.isPlaying)
+        let polledPlaying = polledCandidates.filter { $0.state.isPlaying }
         let winner: PlaybackState?
-        if let best = playing.max(by: { $0.lastSeen < $1.lastSeen }) {
+        if let stream, streamUsable, stream.isPlaying {
+            winner = stream
+        } else if let best = polledPlaying.max(by: { $0.lastSeen < $1.lastSeen }) {
             winner = best.state
-        } else if let best = candidates.max(by: { $0.lastSeen < $1.lastSeen }) {
+        } else if let stream, streamUsable {
+            winner = stream
+        } else if let best = polledCandidates.max(by: { $0.lastSeen < $1.lastSeen }) {
             winner = best.state
         } else if audioFallbackReady {
             winner = audioFallbackState()
@@ -588,7 +593,7 @@ final class NowPlayingController: ObservableObject, MediaControllerProtocol {
             return
         }
 
-        let isFallback = winner.title == "正在播放" && candidates.isEmpty
+        let isFallback = winner.title == "正在播放" && !streamUsable && polledCandidates.isEmpty
         showingAudioFallback = isFallback
 
         // 胜出者换歌/换 App 且没封面时，补抓一次封面（同首歌只抓一次）。
