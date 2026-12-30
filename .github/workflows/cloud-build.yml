@@ -35,7 +35,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: macos-15  # macos-latest 目前是 macOS 26，免费 runner 排队极慢且无 Xcode 16；macos-15 已验证可编
     env:
       PROJECT_NAME: boringNotch
       APP_NAME: "灵动岛"
