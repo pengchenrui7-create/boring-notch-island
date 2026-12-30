@@ -217,12 +217,26 @@ class BoringViewCoordinator: ObservableObject {
             }
         }
         Task { @MainActor in
-            withAnimation(.smooth) {
-                self.sneakPeek.show = status
-                self.sneakPeek.type = type
-                self.sneakPeek.value = value
-                self.sneakPeek.icon = icon
+            // 显隐/类型变化走弹簧动画；数值变化只线性跟随。
+            // 原来 show/type/value/icon 整包在 withAnimation(.smooth) 里，
+            // 连按音量时每次按键都把展开弹簧重播一遍，弹簧没跑完就被下一次
+            // 按键打断，看起来就是一闪一闪、断断续续。拆开后进度条直接跟
+            // 数值走（DraggableProgressBar 的宽度本身就是线性跟随），
+            // 只有出现/消失和换类型时才做弹簧动画。
+            let showChanged = self.sneakPeek.show != status
+            let typeChanged = self.sneakPeek.type != type
+            if showChanged || typeChanged {
+                withAnimation(.smooth) {
+                    self.sneakPeek.show = status
+                    self.sneakPeek.type = type
+                    self.sneakPeek.icon = icon
+                }
             }
+            withAnimation(.linear(duration: 0.08)) {
+                self.sneakPeek.value = value
+            }
+            // 数值变化也会触发 sneakPeek 的 didSet，隐藏计时自动续到
+            // 最后一次按键后 1.5 秒（debounce），连按期间 HUD 常驻。
         }
 
         if type == .mic {
@@ -241,8 +255,12 @@ class BoringViewCoordinator: ObservableObject {
             try? await Task.sleep(for: .seconds(duration))
             guard let self = self, !Task.isCancelled else { return }
             await MainActor.run {
+                // 收起时只关 show，别碰 type/value。原来这里调
+                // toggleSneakPeek(status: false, type: .music) 把 type 改
+                // 成 .music，半路再按音量时 type 在 volume↔music 间横跳，
+                // HUD 布局跟着闪。
                 withAnimation {
-                    self.toggleSneakPeek(status: false, type: .music)
+                    self.sneakPeek.show = false
                     self.sneakPeekDuration = 1.5
                 }
             }

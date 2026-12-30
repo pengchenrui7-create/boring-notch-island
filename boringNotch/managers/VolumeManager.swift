@@ -17,13 +17,30 @@ final class VolumeManager: NSObject, ObservableObject {
     @Published private(set) var isMuted: Bool = false
     @Published private(set) var lastChangeAt: Date = .distantPast
 
-    let visibleDuration: TimeInterval = 1.2
-
     private var didInitialFetch = false
     private let step: Float32 = 1.0 / 16.0
     // Fallback software if hardware mute is not supported
     private var previousVolumeBeforeMute: Float32 = 0.2
     private var softwareMuted: Bool = false
+
+    // MARK: - 连按串行化（2.1 新增）
+    // 快速连按时，两次按键可能在第一次写盘前读到同一个旧值，导致按两下
+    // 只动一格。这里用 pendingTarget 把目标值累加起来，不再每次重读硬件；
+    // HUD 立即显示目标值，CoreAudio 回读只在与目标值差半格以上、且稳定
+    // 150ms 后才采纳（见 fetchCurrentVolume）。
+    private var pendingTarget: Float32?
+    private var pendingTargetSetAt: Date?
+    // 上一次写盘真正写成功的声道。回读只读这些声道，不再 5 个声道取平均
+    // （声道更新有先后，平均值会把进度条短暂拽回去）。
+    private var lastWrittenElements: [UInt32] = []
+    // 与目标值差半格以上的回读值及首次出现时间（用来判断“稳定 150ms”）。
+    private var divergentReadback: (value: Float32, since: Date)?
+
+    /// 连按/拖动时的基准：优先用还没落盘的目标值。
+    private func nextBase() -> Float32 {
+        if let pending = pendingTarget { return pending }
+        return readVolumeInternal() ?? rawVolume
+    }
 
     private override init() {
         super.init()
@@ -31,14 +48,11 @@ final class VolumeManager: NSObject, ObservableObject {
         fetchCurrentVolume()
     }
 
-    var shouldShowOverlay: Bool { Date().timeIntervalSince(lastChangeAt) < visibleDuration }
-
     // MARK: - Public Control API
     @MainActor func increase(stepDivisor: Float = 1.0) {
         let divisor = max(stepDivisor, 0.25)
         let delta = step / Float32(divisor)
-        let current = readVolumeInternal() ?? rawVolume
-        let target = max(0, min(1, current + delta))
+        let target = max(0, min(1, nextBase() + delta))
         setAbsolute(target)
         BoringViewCoordinator.shared.toggleSneakPeek(status: true, type: .volume, value: CGFloat(target))
     }
@@ -46,8 +60,7 @@ final class VolumeManager: NSObject, ObservableObject {
     @MainActor func decrease(stepDivisor: Float = 1.0) {
         let divisor = max(stepDivisor, 0.25)
         let delta = step / Float32(divisor)
-        let current = readVolumeInternal() ?? rawVolume
-        let target = max(0, min(1, current - delta))
+        let target = max(0, min(1, nextBase() - delta))
         setAbsolute(target)
         BoringViewCoordinator.shared.toggleSneakPeek(status: true, type: .volume, value: CGFloat(target))
     }
@@ -75,17 +88,20 @@ final class VolumeManager: NSObject, ObservableObject {
 
     func adjustRelative(delta: Float32) {
         if isMutedInternal() { toggleMuteInternal() }
-        guard let current = readVolumeInternal() else {
-            fetchCurrentVolume()
-            return
-        }
-        let target = max(0, min(1, current + delta))
-        writeVolumeInternal(target)  
+        let target = max(0, min(1, nextBase() + delta))
+        pendingTarget = target
+        pendingTargetSetAt = Date()
+        divergentReadback = nil
+        writeVolumeInternal(target)
         publish(volume: target, muted: isMutedInternal(), touchDate: true)
     }
 
     @MainActor func setAbsolute(_ value: Float32) {
         let clamped = max(0, min(1, value))
+        // 记下目标值：连按/拖动时下一次以它为基准；回读 150ms 内不推翻它。
+        pendingTarget = clamped
+        pendingTargetSetAt = Date()
+        divergentReadback = nil
         let currentlyMuted = isMutedInternal()
         if currentlyMuted && clamped > 0 {
             toggleMuteInternal()
@@ -124,24 +140,43 @@ final class VolumeManager: NSObject, ObservableObject {
     private func fetchCurrentVolume() {
         let deviceID = systemOutputDeviceID()
         guard deviceID != kAudioObjectUnknown else { return }
+        // 只读上次写过的声道（写过主声道就只读主声道），别再 5 个声道取平均。
+        let elements = lastWrittenElements.isEmpty
+            ? [kAudioObjectPropertyElementMain, 1, 2, 3, 4] as [UInt32]
+            : lastWrittenElements
         var volumes: [Float32] = []
-        let candidateElements: [UInt32] = [kAudioObjectPropertyElementMain, 1, 2, 3, 4]
-        for element in candidateElements {
+        for element in elements {
             if let v = readValidatedScalar(deviceID: deviceID, element: element) {
                 volumes.append(v)
             }
         }
         if !volumes.isEmpty {
-            let avg = max(0, min(1, volumes.reduce(0, +) / Float32(volumes.count)))
-            DispatchQueue.main.async {
-                if self.rawVolume != avg {  
-                    if self.didInitialFetch {
-                        self.lastChangeAt = Date()
+            let readback = max(0, min(1, volumes.reduce(0, +) / Float32(volumes.count)))
+            // 刚写完目标值：150ms 内回读不采纳（声道更新有先后，平均值会跳）；
+            // 差半格以上且稳定 150ms 才采纳（说明硬件真没到目标值）。
+            if let pending = pendingTarget, let setAt = pendingTargetSetAt {
+                let age = Date().timeIntervalSince(setAt)
+                if age < 0.15 {
+                    // 太新了，直接忽略这次回读。
+                } else if abs(readback - pending) <= step / 2 {
+                    pendingTarget = nil
+                    pendingTargetSetAt = nil
+                    divergentReadback = nil
+                    adoptReadback(readback)
+                } else if let divergent = divergentReadback,
+                          abs(divergent.value - readback) <= 0.001,
+                          Date().timeIntervalSince(divergent.since) >= 0.15 {
+                    pendingTarget = nil
+                    pendingTargetSetAt = nil
+                    divergentReadback = nil
+                    adoptReadback(readback)
+                } else {
+                    if divergentReadback == nil || abs((divergentReadback?.value ?? -1) - readback) > 0.001 {
+                        divergentReadback = (readback, Date())
                     }
                 }
-                self.rawVolume = avg
-                self.didInitialFetch = true
-
+            } else {
+                adoptReadback(readback)
             }
         }
 
@@ -166,6 +201,19 @@ final class VolumeManager: NSObject, ObservableObject {
                     }
                 }
             }
+        }
+    }
+
+    /// 把一次 CoreAudio 回读采纳为当前音量（主线程）。
+    private func adoptReadback(_ value: Float32) {
+        DispatchQueue.main.async {
+            if self.rawVolume != value {
+                if self.didInitialFetch {
+                    self.lastChangeAt = Date()
+                }
+            }
+            self.rawVolume = value
+            self.didInitialFetch = true
         }
     }
 
@@ -224,36 +272,41 @@ final class VolumeManager: NSObject, ObservableObject {
     private func readVolumeInternal() -> Float32? {
         let deviceID = systemOutputDeviceID()
         if deviceID == kAudioObjectUnknown { return nil }
+        // 只读上次写过的声道；没写过时才回退到 5 个声道取平均。
+        let elements = lastWrittenElements.isEmpty
+            ? [kAudioObjectPropertyElementMain, 1, 2, 3, 4] as [UInt32]
+            : lastWrittenElements
         var collected: [Float32] = []
-        for el in [kAudioObjectPropertyElementMain, 1, 2, 3, 4] {
+        for el in elements {
             if let v = readValidatedScalar(deviceID: deviceID, element: el) { collected.append(v) }
         }
         guard !collected.isEmpty else { return nil }
         return collected.reduce(0, +) / Float32(collected.count)
     }
 
-    private func writeVolumeInternal(_ value: Float32) {
+    /// 写盘，返回实际写成功的声道（记下来供回读用）。
+    @discardableResult
+    private func writeVolumeInternal(_ value: Float32) -> [UInt32] {
         let deviceID = systemOutputDeviceID()
-        if deviceID == kAudioObjectUnknown { return }
+        if deviceID == kAudioObjectUnknown { return [] }
         let newVal = max(0, min(1, value))
 
-        var written = false
+        var written: [UInt32] = []
         if writeValidatedScalar(
             deviceID: deviceID, element: kAudioObjectPropertyElementMain, value: newVal)
         {
-            written = true
+            written.append(kAudioObjectPropertyElementMain)
         } else {
-            var any = false
             for el in [UInt32](1...4) {
                 if writeValidatedScalar(deviceID: deviceID, element: el, value: newVal) {
-                    any = true
+                    written.append(el)
                 }
             }
-            written = any
         }
-        if !written {
-            // silent fail
+        if !written.isEmpty {
+            lastWrittenElements = written
         }
+        return written
     }
 
     private func isMutedInternal() -> Bool {

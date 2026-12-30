@@ -130,6 +130,8 @@ extension MediaControllerType {
             return "Connects directly to the Apple Music app."
         case .youtubeMusic:
             return "Requires a third-party client with API plugin enabled."
+        case .netEase:
+            return "For the NetEase Cloud Music Mac app. Live state still comes from the system player; local library data is used to fill in missing album art. No favorite/volume/shuffle/repeat control."
         }
     }
 }

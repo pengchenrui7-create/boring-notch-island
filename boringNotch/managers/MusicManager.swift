@@ -131,6 +131,10 @@ class MusicManager: ObservableObject {
             newController = SpotifyController()
         case .youtubeMusic:
             newController = YouTubeMusicController()
+        case .netEase:
+            // 网易云专属控制器：实时状态仍走 MediaRemote，只补封面。
+            // 只有用户在设置里主动选了它才会创建。
+            newController = NetEaseMusicController()
         }
 
         // Set up state observation for the new controller
